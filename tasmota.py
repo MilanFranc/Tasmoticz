@@ -144,6 +144,11 @@ class Handler:
         fullName = '/'.join(fulltopic)
         cmndName = '/'.join(cmndtopic)
 
+        # Ignore topics from other plugins. The device topic is the last part,
+        # optional room levels may precede it (kitchen/tasmota_ABC123)
+        if not fullName.split('/')[-1].startswith("tasmota"):
+            return True
+
         # fullName should now contain all subtopic parts except for %prefix%es and tail
         # I.e. fullName is uniquely identifying the sensor or button referred by the message
         Debug("Handler::onMQTTPublish: device: {}, cmnd: {}, tail: {}, message: {}".format(
