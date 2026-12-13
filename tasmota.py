@@ -69,12 +69,18 @@ class Handler:
 
         try:
             description = json.loads(Devices[Unit].Description)
-            topic = '{}/{}'.format(description['Topic'],
-                                   description['Command'])
         except:
             return False
 
-        msg = d2t(description['Command'], Command)
+        command = description['Command']
+        if Devices[Unit].SwitchType == 7 and Command == "Set Level":
+            # A dimmer gets its level from the separate Dimmer command
+            level = max(0, min(100, int(round(float(Level)))))
+            topic = '{}/{}'.format(description['Topic'], 'Dimmer' + command[5:])
+            msg = str(level)
+        else:
+            topic = '{}/{}'.format(description['Topic'], command)
+            msg = d2t(command, Command)
         if msg is None:
             Debug("Handler::onDomoticzCommand: no message")
             return False
@@ -160,6 +166,8 @@ class Handler:
             updateNetDevices(fullName, cmndName, message)
         elif tail == 'ENERGY':  # nop
             updateEnergyDevices(fullName, cmndName, message)
+        elif tail == 'STATUS11':
+            updateStatus11(fullName, cmndName, message)
 
         return True
 
@@ -212,6 +220,18 @@ def getStateDevices(message):
         except:
             pass
     return states
+
+
+# Check if a tasmota state attribute is a power output (POWER or POWER1..POWER32)
+def isPowerAttr(attr):
+    return attr in ['POWER'] + ['POWER{}'.format(r) for r in range(1, 33)]
+
+
+# Find the tasmota Dimmer value matching a POWER* attribute (POWER -> Dimmer, POWER1 -> Dimmer1)
+def dimmerValue(message, attr):
+    if not isPowerAttr(attr) or not isinstance(message, collections.Mapping):
+        return None
+    return message.get('Dimmer' + attr[5:])
 
 
 # Collects a list of all supported attribute sensor/type/value tuples from tasmota tele SENSOR messages
@@ -298,7 +318,7 @@ def deviceByAttr(idxs, attr):
 
 
 # Create a domoticz device from infos extracted out of tasmota STATE tele messages (POWER*)
-def createStateDevice(fullName, cmndName, deviceAttr):
+def createStateDevice(fullName, cmndName, deviceAttr, dimmer=False):
     '''
     Create domoticz device for deviceName
     DeviceID is hash of fullName
@@ -317,8 +337,13 @@ def createStateDevice(fullName, cmndName, deviceAttr):
             description["Type"] = ""
         else:
             description["Type"] = deviceAttr[5:]
-        Domoticz.Device(Name=deviceName, Unit=idx, TypeName="Switch", Used=1,
-                        Description=json.dumps(description, indent=2, ensure_ascii=False), DeviceID=deviceHash).Create()
+        if dimmer:
+            # Dimmers have no TypeName: Type 244/Subtype 73/Switchtype 7 is a Domoticz dimmer
+            Domoticz.Device(Name=deviceName, Unit=idx, Type=244, Subtype=73, Switchtype=7, Used=1,
+                            Description=json.dumps(description, indent=2, ensure_ascii=False), DeviceID=deviceHash).Create()
+        else:
+            Domoticz.Device(Name=deviceName, Unit=idx, TypeName="Switch", Used=1,
+                            Description=json.dumps(description, indent=2, ensure_ascii=False), DeviceID=deviceHash).Create()
         if idx in Devices:
             # Remove hardware/plugin name from domoticz device name
             Devices[idx].Update(
@@ -421,6 +446,14 @@ def t2d(attr, value, type, subtype):
 
 # Update a tasmota attributes value in its associated domoticz device idx
 def updateValue(idx, attr, value):
+    if Devices[idx].SwitchType == 7 and isPowerAttr(attr):
+        # Only POWER is known here (e.g. a plain POWER RESULT), keep the last dim level
+        try:
+            level = int(round(float(Devices[idx].sValue)))
+        except (TypeError, ValueError):
+            level = 0
+        updateDimmerValue(idx, value, level)
+        return
     nValue, sValue = t2d(attr, value, Devices[idx].Type, Devices[idx].SubType)
     if nValue != None and sValue != None:
         if Devices[idx].nValue != nValue or Devices[idx].sValue != sValue:
@@ -429,31 +462,56 @@ def updateValue(idx, attr, value):
             Devices[idx].Update(nValue=nValue, sValue=sValue)
 
 
+# Update a dimmer domoticz device from its tasmota POWER (on/off) and Dimmer (0-100) values
+def updateDimmerValue(idx, power, dimmer):
+    level = max(0, min(100, int(round(float(dimmer)))))
+    if str(power).upper() != "ON" or level <= 0:
+        nValue = 0
+    elif level >= 100:
+        nValue = 1
+    else:
+        nValue = 2
+    sValue = str(level)
+    if Devices[idx].nValue != nValue or Devices[idx].sValue != sValue:
+        Debug("tasmota::updateDimmerValue: Idx:{}, POWER: {}, Dimmer: {}, nValue: {}, sValue: {}".format(
+            idx, power, dimmer, nValue, sValue))
+        Devices[idx].Update(nValue=nValue, sValue=sValue)
+
+
 # Update domoticz device values related to tasmota STATE message (POWER*), create device if it does not exist yet
 # Returns true if a new device was created
 def updateStateDevices(fullName, cmndName, message):
     ret = False
     idxs = findDevices(fullName)
     for attr, value in getStateDevices(message):
+        dimmer = dimmerValue(message, attr)
         idx = deviceByAttr(idxs, attr)
         if idx == None:
-            idx = createStateDevice(fullName, cmndName, attr)
+            idx = createStateDevice(fullName, cmndName, attr, dimmer is not None)
             if idx != None:
                 ret = True
         if idx != None:
-            updateValue(idx, attr, value)
+            if dimmer is not None and Devices[idx].SwitchType == 7:
+                updateDimmerValue(idx, value, dimmer)
+            else:
+                updateValue(idx, attr, value)
     return ret
 
 
 # Update domoticz device related to tasmota RESULT message (e.g. on power on/off)
 def updateResultDevice(fullName, message):
     idxs = findDevices(fullName)
-    attr, value = next(iter(message.items()))
     for idx in idxs:
         try:
             description = json.loads(Devices[idx].Description)
-            if description['Command'] == attr:
-                updateValue(idx, attr, value)
+            command = description['Command']
+            if command not in message:
+                continue
+            dimmer = dimmerValue(message, command)
+            if dimmer is not None and Devices[idx].SwitchType == 7:
+                updateDimmerValue(idx, message[command], dimmer)
+            else:
+                updateValue(idx, command, message[command])
         except Exception as e:
             Domoticz.Error("tasmota::updateResultDevice: Update value for idx {} failed: {}".format(idx, str(e)))
 
@@ -574,9 +632,16 @@ def updateNetDevices(fullName, cmndName, message):
 def updateEnergyDevices(fullName, cmndName, message):
     pass
 
+
+def updateStatus11(fullName, cmndName, message):
+    # STATUS11 (StatusSTS) has the same content as the tele STATE message, just wrapped
+    if isinstance(message, collections.Mapping) and isinstance(message.get('StatusSTS'), collections.Mapping):
+        message = message['StatusSTS']
+    return updateStateDevices(fullName, cmndName, message)
+
+
 # TODO
 # other types of switches (interlock, inching, shutters...)
-# dimmers
 # color control
 # UI translations
 # send RSSI on updates, RSSI as sensor value
